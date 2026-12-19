@@ -1,0 +1,689 @@
+#cloud-config
+package_update: true
+
+packages:
+  - build-essential
+  - dmsetup
+  - nfs-kernel-server
+  - nfs-common
+  - nftables
+  - bpftrace
+  - strace
+  - psmisc
+  - lsof
+
+write_files:
+  - path: /etc/sysctl.d/99-dstate-lab.conf
+    permissions: '0644'
+    content: |
+      # Prevent the kernel from panicking when a lab process stays in D state
+      kernel.hung_task_panic = 0
+
+  - path: /etc/exports.d/dlab.exports
+    permissions: '0644'
+    content: |
+      /srv/dlab-nfs 127.0.0.1(rw,sync,no_subtree_check,no_root_squash)
+
+  - path: /usr/src/dstuck/dstuck.c
+    permissions: '0644'
+    content: |
+      #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
+      #include <linux/atomic.h>
+      #include <linux/fs.h>
+      #include <linux/init.h>
+      #include <linux/kernel.h>
+      #include <linux/module.h>
+      #include <linux/proc_fs.h>
+      #include <linux/sched.h>
+      #include <linux/uaccess.h>
+      #include <linux/wait.h>
+
+      #define PROC_NAME "dstuck"
+
+      static struct proc_dir_entry *dstuck_entry;
+      static DECLARE_WAIT_QUEUE_HEAD(dstuck_wq);
+      static atomic_t dstuck_gen = ATOMIC_INIT(0);
+      static atomic_t dstuck_waiters = ATOMIC_INIT(0);
+      static atomic_t dstuck_unloading = ATOMIC_INIT(0);
+
+      static ssize_t dstuck_read(struct file *file, char __user *buf,
+      			   size_t count, loff_t *ppos)
+      {
+      	int start_gen;
+      	char msg[64];
+      	int len;
+
+      	if (*ppos > 0 || atomic_read(&dstuck_unloading))
+      		return 0;
+
+      	start_gen = atomic_read(&dstuck_gen);
+      	atomic_inc(&dstuck_waiters);
+
+      	pr_info("pid=%d (%s) entering TASK_UNINTERRUPTIBLE sleep (gen=%d)\n",
+      		current->pid, current->comm, start_gen);
+
+      	/* Uninterruptible wait: ignores SIGINT, SIGTERM, and SIGKILL */
+      	wait_event(dstuck_wq,
+      		   atomic_read(&dstuck_gen) != start_gen ||
+      		   atomic_read(&dstuck_unloading));
+
+      	atomic_dec(&dstuck_waiters);
+
+      	pr_info("pid=%d (%s) released (gen=%d)\n",
+      		current->pid, current->comm, atomic_read(&dstuck_gen));
+
+      	len = scnprintf(msg, sizeof(msg), "released (gen=%d)\n",
+      			atomic_read(&dstuck_gen));
+      	return simple_read_from_buffer(buf, count, ppos, msg, len);
+      }
+
+      static ssize_t dstuck_write(struct file *file, const char __user *buf,
+      			    size_t count, loff_t *ppos)
+      {
+      	int new_gen = atomic_inc_return(&dstuck_gen);
+
+      	pr_info("write by pid=%d (%s) waking %d waiter(s) (gen=%d)\n",
+      		current->pid, current->comm, atomic_read(&dstuck_waiters),
+      		new_gen);
+      	wake_up_all(&dstuck_wq);
+      	return count;
+      }
+
+      static const struct proc_ops dstuck_proc_ops = {
+      	.proc_read = dstuck_read,
+      	.proc_write = dstuck_write,
+      };
+
+      static int __init dstuck_init(void)
+      {
+      	dstuck_entry = proc_create(PROC_NAME, 0666, NULL, &dstuck_proc_ops);
+      	if (!dstuck_entry) {
+      		pr_err("failed to create /proc/%s\n", PROC_NAME);
+      		return -ENOMEM;
+      	}
+      	pr_info("loaded; read /proc/%s to enter D state, write to release\n",
+      		PROC_NAME);
+      	return 0;
+      }
+
+      static void __exit dstuck_exit(void)
+      {
+      	atomic_set(&dstuck_unloading, 1);
+      	wake_up_all(&dstuck_wq);
+      	proc_remove(dstuck_entry);
+      	pr_info("unloaded\n");
+      }
+
+      module_init(dstuck_init);
+      module_exit(dstuck_exit);
+
+      MODULE_LICENSE("GPL");
+      MODULE_AUTHOR("dstate-lab");
+      MODULE_DESCRIPTION("Uninterruptible D-state lab via /proc/dstuck");
+
+  - path: /usr/src/dstuck/Makefile
+    permissions: '0644'
+    content: |
+      obj-m += dstuck.o
+      KDIR ?= /lib/modules/$(shell uname -r)/build
+
+      all:
+      	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+
+      clean:
+      	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
+
+  - path: /usr/local/sbin/dlab-init
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      STATE_DIR="/var/lib/dstate-lab"
+      RUN_DIR="/run/dlab"
+      DISK_IMG="${STATE_DIR}/disk.img"
+      DM_NAME="dlab-disk"
+      NFS_EXPORT="/srv/dlab-nfs"
+      NFS_MOUNT="/mnt/dlab-nfs"
+
+      mkdir -p "${STATE_DIR}" "${RUN_DIR}" "${NFS_EXPORT}" "${NFS_MOUNT}"
+      chmod 0777 "${NFS_EXPORT}"
+
+      # 1. Disk lab: loop device + device-mapper linear target
+      if [ ! -f "${DISK_IMG}" ]; then
+        dd if=/dev/zero of="${DISK_IMG}" bs=1M count=64 status=none
+      fi
+
+      LOOP_DEV="$(losetup -j "${DISK_IMG}" | awk -F: 'NR==1 {print $1}')"
+      if [ -z "${LOOP_DEV}" ]; then
+        LOOP_DEV="$(losetup --find --show "${DISK_IMG}")"
+      fi
+
+      if ! timeout 10 dmsetup info "${DM_NAME}" >/dev/null 2>&1; then
+        SECTORS="$(blockdev --getsz "${LOOP_DEV}")"
+        timeout 10 dmsetup create "${DM_NAME}" --table "0 ${SECTORS} linear ${LOOP_DEV} 0"
+      fi
+
+      # 2. NFS lab: loopback hard NFSv4 mount
+      if [ ! -f "${NFS_EXPORT}/testfile" ]; then
+        echo "dstate-lab nfs test file" > "${NFS_EXPORT}/testfile"
+      fi
+
+      systemctl start nfs-kernel-server
+      exportfs -ra
+
+      if ! awk -v mp="${NFS_MOUNT}" '$2 == mp {found=1} END {exit !found}' /proc/mounts; then
+        # Make sure no leftover block rule prevents mounting on boot
+        nft delete table inet dlab_nfs >/dev/null 2>&1 || true
+        timeout 15 mount -t nfs4 -o hard,proto=tcp,port=2049,noac,lookupcache=none,timeo=20,retrans=2 \
+          127.0.0.1:"${NFS_EXPORT}" "${NFS_MOUNT}"
+      fi
+
+      # 3. Kernel module lab: /proc/dstuck
+      if [ ! -e /proc/dstuck ]; then
+        modprobe dstuck || insmod /usr/src/dstuck/dstuck.ko
+      fi
+
+  - path: /etc/systemd/system/dlab-init.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Initialize D-state lab devices, NFS mount, and kernel module
+      After=local-fs.target network-online.target nfs-kernel-server.service
+      Wants=nfs-kernel-server.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/dlab-init
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /usr/local/bin/dlab
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      RUN_DIR="/run/dlab"
+      DM_NAME="dlab-disk"
+      DM_DEV="/dev/mapper/${DM_NAME}"
+      NFS_MOUNT="/mnt/dlab-nfs"
+      NFT_TABLE="dlab_nfs"
+      PROC_FILE="/proc/dstuck"
+
+      usage() {
+        cat <<'EOF'
+      dlab - Linux D-state (uninterruptible sleep) lab helper
+
+      Usage:
+        dlab start <disk|nfs|module|all>     Start a lab and put a process into D state
+        dlab release <disk|nfs|module|all>   Release a lab so stuck process(es) unblock
+        dlab ps                              List all processes currently in D state
+        dlab stack [pid]                     Show kernel stack & pending signals for <pid> (or all D-state PIDs)
+        dlab kill <pid>                      Try kill -9 on <pid> and show whether it survived
+        dlab status                          Show status of all labs, sysctl, and stuck processes
+        dlab help                            Show this help
+
+      Labs:
+        disk    Suspends device-mapper target /dev/mapper/dlab-disk while a dd write runs
+        nfs     Blocks loopback NFS (127.0.0.1:2049) via nftables and accesses /mnt/dlab-nfs
+        module  Reads /proc/dstuck (kernel module dstuck); write to /proc/dstuck to release
+
+      Tips:
+        - Commands inside dlab are wrapped in timeout so stuck I/O will not hang your shell.
+        - Try `dlab stack <pid>` before and after `dlab kill <pid>` to see pending SIGKILL.
+      EOF
+      }
+
+      need_root() {
+        if [ "${EUID}" -ne 0 ]; then
+          exec sudo "$0" "$@"
+        fi
+      }
+
+      ensure_run_dir() {
+        mkdir -p "${RUN_DIR}"
+      }
+
+      is_pid_alive() {
+        local pid="$1"
+        [ -n "${pid}" ] && [ -d "/proc/${pid}" ]
+      }
+
+      get_pid_state() {
+        local pid="$1"
+        timeout 3 ps -o stat= -p "${pid}" 2>/dev/null | tr -d ' ' || true
+      }
+
+      wait_for_d_state() {
+        local pid="$1"
+        local max_checks="${2:-30}"
+        local i state
+        for ((i = 0; i < max_checks; i++)); do
+          state="$(get_pid_state "${pid}")"
+          if [[ "${state}" == D* ]]; then
+            return 0
+          fi
+          if ! is_pid_alive "${pid}"; then
+            return 1
+          fi
+          sleep 0.1
+        done
+        return 1
+      }
+
+      wait_for_exit() {
+        local pid="$1"
+        local max_checks="${2:-50}"
+        local i
+        for ((i = 0; i < max_checks; i++)); do
+          if ! is_pid_alive "${pid}"; then
+            return 0
+          fi
+          sleep 0.2
+        done
+        return 1
+      }
+
+      is_dm_suspended() {
+        local attr
+        attr="$(timeout 5 dmsetup info -c --noheadings -o attr "${DM_NAME}" 2>/dev/null || true)"
+        [[ "${attr}" == *s* ]]
+      }
+
+      is_nfs_mounted() {
+        awk -v mp="${NFS_MOUNT}" '$2 == mp {found=1} END {exit !found}' /proc/mounts
+      }
+
+      is_nfs_blocked() {
+        timeout 5 nft list table inet "${NFT_TABLE}" >/dev/null 2>&1
+      }
+
+      show_pid_line() {
+        local pid="$1"
+        timeout 5 ps -o pid=,ppid=,stat=,etime=,wchan:32=,args= -p "${pid}" 2>/dev/null || true
+      }
+
+      start_disk() {
+        ensure_run_dir
+        if ! timeout 5 dmsetup info "${DM_NAME}" >/dev/null 2>&1; then
+          /usr/local/sbin/dlab-init
+        fi
+
+        if is_dm_suspended; then
+          echo "[disk] ${DM_NAME} is already suspended; resuming first to start a fresh dd write..."
+          timeout 10 dmsetup resume "${DM_NAME}"
+          sleep 0.2
+        fi
+
+        echo "[disk] Starting dd write to ${DM_DEV}..."
+        nohup dd if=/dev/zero of="${DM_DEV}" bs=4K count=16384 oflag=dsync \
+          </dev/null >"${RUN_DIR}/disk.log" 2>&1 &
+        local pid=$!
+
+        # Give dd a moment to begin writing, then suspend the dm device mid-write
+        sleep 0.2
+        echo "[disk] Suspending device-mapper target ${DM_NAME}..."
+        timeout 10 dmsetup suspend "${DM_NAME}"
+
+        # Safeguard: if dd finished before suspend completed, issue one direct write against suspended device
+        if ! is_pid_alive "${pid}"; then
+          echo "[disk] First dd completed before suspend; issuing direct write against suspended ${DM_DEV}..."
+          nohup dd if=/dev/zero of="${DM_DEV}" bs=4K count=1 oflag=direct \
+            </dev/null >"${RUN_DIR}/disk.log" 2>&1 &
+          pid=$!
+        fi
+
+        echo "${pid}" > "${RUN_DIR}/disk.pid"
+
+        if wait_for_d_state "${pid}" 40; then
+          echo "[disk] Process ${pid} is now stuck in D state:"
+          show_pid_line "${pid}"
+        else
+          echo "[disk] Warning: process ${pid} did not enter D state within 4s (state: $(get_pid_state "${pid}"))."
+          show_pid_line "${pid}"
+        fi
+        echo "[disk] Inspect: dlab stack ${pid}   |   Try kill: dlab kill ${pid}   |   Release: dlab release disk"
+      }
+
+      release_disk() {
+        ensure_run_dir
+        local pid=""
+        if [ -f "${RUN_DIR}/disk.pid" ]; then
+          pid="$(cat "${RUN_DIR}/disk.pid" 2>/dev/null || true)"
+        fi
+
+        if is_dm_suspended; then
+          echo "[disk] Resuming device-mapper target ${DM_NAME}..."
+          timeout 10 dmsetup resume "${DM_NAME}"
+        else
+          echo "[disk] ${DM_NAME} is not suspended."
+        fi
+
+        if is_pid_alive "${pid}"; then
+          # Stop any remaining dd blocks cleanly once unblocked
+          kill -TERM "${pid}" 2>/dev/null || true
+          if wait_for_exit "${pid}" 50; then
+            echo "[disk] Process ${pid} unblocked and exited."
+          else
+            echo "[disk] Warning: process ${pid} is still running (state: $(get_pid_state "${pid}"))."
+          fi
+        elif [ -n "${pid}" ]; then
+          echo "[disk] Process ${pid} already exited."
+        fi
+        rm -f "${RUN_DIR}/disk.pid"
+      }
+
+      start_nfs() {
+        ensure_run_dir
+        if ! is_nfs_mounted; then
+          /usr/local/sbin/dlab-init
+        fi
+
+        echo "[nfs] Adding nftables drop rule for 127.0.0.1:2049 (table inet ${NFT_TABLE})..."
+        timeout 10 nft -f - <<EOF
+      table inet ${NFT_TABLE} {
+        chain output {
+          type filter hook output priority 0; policy accept;
+          ip daddr 127.0.0.1 tcp dport 2049 drop
+          ip saddr 127.0.0.1 tcp sport 2049 drop
+        }
+      }
+      EOF
+
+        local probe="${NFS_MOUNT}/probe"
+        echo "[nfs] Running touch ${probe} on hard NFS mount..."
+        nohup touch "${probe}" </dev/null >"${RUN_DIR}/nfs.log" 2>&1 &
+        local pid=$!
+        echo "${pid}" > "${RUN_DIR}/nfs.pid"
+
+        if wait_for_d_state "${pid}" 40; then
+          echo "[nfs] Process ${pid} is now stuck in D state:"
+          show_pid_line "${pid}"
+        else
+          echo "[nfs] Warning: process ${pid} did not enter D state within 4s (state: $(get_pid_state "${pid}"))."
+          show_pid_line "${pid}"
+        fi
+        echo "[nfs] Inspect: dlab stack ${pid}   |   Try kill: dlab kill ${pid}   |   Release: dlab release nfs"
+      }
+
+      release_nfs() {
+        ensure_run_dir
+        local pid=""
+        if [ -f "${RUN_DIR}/nfs.pid" ]; then
+          pid="$(cat "${RUN_DIR}/nfs.pid" 2>/dev/null || true)"
+        fi
+
+        if is_nfs_blocked; then
+          echo "[nfs] Removing nftables table inet ${NFT_TABLE}..."
+          timeout 10 nft delete table inet "${NFT_TABLE}"
+        else
+          echo "[nfs] No nftables block rule (${NFT_TABLE}) active."
+        fi
+
+        if is_pid_alive "${pid}"; then
+          echo "[nfs] Waiting for process ${pid} to recover (NFS TCP retransmit may take a few seconds)..."
+          if wait_for_exit "${pid}" 100; then
+            echo "[nfs] Process ${pid} unblocked and exited."
+          else
+            echo "[nfs] Note: process ${pid} is still waiting on TCP backoff (state: $(get_pid_state "${pid}")); it should recover shortly."
+          fi
+        elif [ -n "${pid}" ]; then
+          echo "[nfs] Process ${pid} already exited."
+        fi
+        rm -f "${RUN_DIR}/nfs.pid"
+      }
+
+      start_module() {
+        ensure_run_dir
+        if [ ! -e "${PROC_FILE}" ]; then
+          /usr/local/sbin/dlab-init
+        fi
+
+        echo "[module] Starting cat ${PROC_FILE}..."
+        nohup cat "${PROC_FILE}" </dev/null >"${RUN_DIR}/module.log" 2>&1 &
+        local pid=$!
+        echo "${pid}" > "${RUN_DIR}/module.pid"
+
+        if wait_for_d_state "${pid}" 30; then
+          echo "[module] Process ${pid} is now stuck in D state:"
+          show_pid_line "${pid}"
+        else
+          echo "[module] Warning: process ${pid} did not enter D state within 3s (state: $(get_pid_state "${pid}"))."
+          show_pid_line "${pid}"
+        fi
+        echo "[module] Inspect: dlab stack ${pid}   |   Try kill: dlab kill ${pid}   |   Release: dlab release module"
+      }
+
+      release_module() {
+        ensure_run_dir
+        local pid=""
+        if [ -f "${RUN_DIR}/module.pid" ]; then
+          pid="$(cat "${RUN_DIR}/module.pid" 2>/dev/null || true)"
+        fi
+
+        if [ -e "${PROC_FILE}" ]; then
+          echo "[module] Writing to ${PROC_FILE} to wake waiters..."
+          timeout 5 sh -c "echo release > '${PROC_FILE}'"
+        else
+          echo "[module] ${PROC_FILE} does not exist (is dstuck module loaded?)."
+        fi
+
+        if is_pid_alive "${pid}"; then
+          if wait_for_exit "${pid}" 30; then
+            echo "[module] Process ${pid} unblocked and exited."
+          else
+            echo "[module] Warning: process ${pid} is still alive (state: $(get_pid_state "${pid}"))."
+          fi
+        elif [ -n "${pid}" ]; then
+          echo "[module] Process ${pid} already exited."
+        fi
+        rm -f "${RUN_DIR}/module.pid"
+      }
+
+      cmd_ps() {
+        local out
+        out="$(timeout 5 ps -eo pid,ppid,stat,etime,wchan:32,args | awk 'NR==1 || $3 ~ /^D/')"
+        local count
+        count="$(printf '%s\n' "${out}" | wc -l)"
+        if [ "${count}" -le 1 ]; then
+          echo "No processes currently in D state."
+        else
+          printf '%s\n' "${out}"
+        fi
+      }
+
+      show_one_stack() {
+        local pid="$1"
+        if ! is_pid_alive "${pid}"; then
+          echo "PID ${pid} does not exist." >&2
+          return 1
+        fi
+        echo "=== PID ${pid} ==="
+        timeout 5 ps -o pid,ppid,stat,etime,wchan:32,args -p "${pid}" || true
+        echo "--- /proc/${pid}/status (State & pending signals) ---"
+        timeout 5 grep -E '^(Name|State|SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt):' "/proc/${pid}/status" || true
+        echo "--- /proc/${pid}/wchan ---"
+        timeout 5 cat "/proc/${pid}/wchan" 2>/dev/null || true
+        echo ""
+        echo "--- /proc/${pid}/stack ---"
+        timeout 5 cat "/proc/${pid}/stack" 2>/dev/null || echo "(unable to read stack)"
+      }
+
+      cmd_stack() {
+        local pid="${1:-}"
+        if [ -n "${pid}" ]; then
+          show_one_stack "${pid}"
+          return 0
+        fi
+        local pids
+        pids="$(timeout 5 ps -eo pid=,stat= | awk '$2 ~ /^D/ {print $1}')"
+        if [ -z "${pids}" ]; then
+          echo "No processes currently in D state."
+          return 0
+        fi
+        local p
+        for p in ${pids}; do
+          show_one_stack "${p}"
+          echo ""
+        done
+      }
+
+      cmd_kill() {
+        local pid="${1:-}"
+        if [ -z "${pid}" ]; then
+          echo "Usage: dlab kill <pid>" >&2
+          exit 1
+        fi
+        if ! is_pid_alive "${pid}"; then
+          echo "PID ${pid} does not exist." >&2
+          exit 1
+        fi
+
+        local before_state
+        before_state="$(get_pid_state "${pid}")"
+        echo "Sending SIGKILL (kill -9) to PID ${pid} (state before: ${before_state})..."
+        kill -9 "${pid}" 2>/dev/null || true
+        sleep 1
+
+        if is_pid_alive "${pid}"; then
+          local after_state
+          after_state="$(get_pid_state "${pid}")"
+          echo "PID ${pid} is STILL ALIVE (state: ${after_state})!"
+          echo "SIGKILL is queued as pending and cannot be delivered until the kernel wait completes:"
+          timeout 5 grep -E '^(Name|State|SigPnd|ShdPnd):' "/proc/${pid}/status" || true
+          echo "Note: bit 9 (0x100) in ShdPnd/SigPnd is SIGKILL waiting to run upon wake-up."
+        else
+          echo "PID ${pid} TERMINATED after SIGKILL."
+          if [[ "${before_state}" == D* ]]; then
+            echo "Note: It was in TASK_KILLABLE (which displays as D in ps, e.g. modern NFS hard mounts)"
+            echo "      or unblocked just as SIGKILL arrived."
+          fi
+        fi
+      }
+
+      cmd_status() {
+        echo "=== D-state Lab Status ==="
+        echo "Kernel:            $(uname -r)"
+        echo "hung_task_panic:   $(sysctl -n kernel.hung_task_panic 2>/dev/null || echo unknown)"
+        echo "hung_task_timeout: $(sysctl -n kernel.hung_task_timeout_secs 2>/dev/null || echo unknown)s"
+
+        if timeout 5 dmsetup info "${DM_NAME}" >/dev/null 2>&1; then
+          if is_dm_suspended; then
+            echo "Lab 1 (disk):      ${DM_DEV} PRESENT [SUSPENDED]"
+          else
+            echo "Lab 1 (disk):      ${DM_DEV} PRESENT [ACTIVE]"
+          fi
+        else
+          echo "Lab 1 (disk):      ${DM_DEV} NOT CONFIGURED"
+        fi
+
+        if is_nfs_mounted; then
+          if is_nfs_blocked; then
+            echo "Lab 2 (nfs):       ${NFS_MOUNT} MOUNTED [BLOCKED via nftables inet ${NFT_TABLE}]"
+          else
+            echo "Lab 2 (nfs):       ${NFS_MOUNT} MOUNTED [OPEN]"
+          fi
+        else
+          echo "Lab 2 (nfs):       ${NFS_MOUNT} NOT MOUNTED"
+        fi
+
+        if [ -e "${PROC_FILE}" ]; then
+          echo "Lab 3 (module):    ${PROC_FILE} PRESENT (module dstuck loaded)"
+        else
+          echo "Lab 3 (module):    ${PROC_FILE} MISSING"
+        fi
+
+        echo ""
+        echo "=== Current D-state Processes ==="
+        cmd_ps
+      }
+
+      cmd="${1:-help}"
+      shift || true
+
+      case "${cmd}" in
+        start)
+          need_root start "$@"
+          target="${1:-}"
+          case "${target}" in
+            disk) start_disk ;;
+            nfs) start_nfs ;;
+            module|kmod|proc) start_module ;;
+            all)
+              start_disk
+              echo ""
+              start_nfs
+              echo ""
+              start_module
+              ;;
+            *)
+              echo "Usage: dlab start <disk|nfs|module|all>" >&2
+              exit 1
+              ;;
+          esac
+          ;;
+        release)
+          need_root release "$@"
+          target="${1:-}"
+          case "${target}" in
+            disk) release_disk ;;
+            nfs) release_nfs ;;
+            module|kmod|proc) release_module ;;
+            all)
+              release_disk
+              echo ""
+              release_nfs
+              echo ""
+              release_module
+              ;;
+            *)
+              echo "Usage: dlab release <disk|nfs|module|all>" >&2
+              exit 1
+              ;;
+          esac
+          ;;
+        ps|list|stuck)
+          need_root ps "$@"
+          cmd_ps
+          ;;
+        stack)
+          need_root stack "$@"
+          cmd_stack "${1:-}"
+          ;;
+        kill)
+          need_root kill "$@"
+          cmd_kill "${1:-}"
+          ;;
+        status)
+          need_root status "$@"
+          cmd_status
+          ;;
+        help|-h|--help)
+          usage
+          ;;
+        *)
+          echo "Unknown command: ${cmd}" >&2
+          usage
+          exit 1
+          ;;
+      esac
+
+runcmd:
+  - sysctl --system
+  - DEBIAN_FRONTEND=noninteractive apt-get install -y "linux-headers-$(uname -r)"
+  - DEBIAN_FRONTEND=noninteractive apt-get install -y "linux-modules-extra-$(uname -r)" || true
+  - make -C /usr/src/dstuck
+  - install -D -m 0644 /usr/src/dstuck/dstuck.ko "/lib/modules/$(uname -r)/extra/dstuck.ko"
+  - depmod -a
+  - sh -c 'echo dstuck > /etc/modules-load.d/dstuck.conf'
+  - mkdir -p /srv/dlab-nfs /mnt/dlab-nfs /var/lib/dstate-lab /run/dlab
+  - chmod 0777 /srv/dlab-nfs
+  - systemctl enable --now nftables
+  - systemctl enable --now nfs-kernel-server
+  - exportfs -ra
+  - systemctl daemon-reload
+  - systemctl enable --now dlab-init.service
